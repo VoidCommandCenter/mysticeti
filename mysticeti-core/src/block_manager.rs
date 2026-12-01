@@ -61,7 +61,9 @@ impl BlockManager {
             return vec![];
         }
         let prev = round - 1;
-        self.store.references_at_round(prev)
+        let mut refs = self.store.references_at_round(prev);
+        refs.sort_by_key(|r| (r.round, r.authority.0, r.digest.0));
+        refs
     }
 }
 

@@ -37,22 +37,23 @@ impl Linearizer {
                 }
             }
         }
-        let mut queue: std::collections::VecDeque<_> = in_degree
+        // Replicas must choose the same next block when multiple dependencies are satisfied.
+        let order_key = |r: &crate::types::BlockReference| (r.round, r.authority.0, r.digest.0);
+        let mut ready: std::collections::BTreeMap<_, _> = in_degree
             .iter()
-            .filter(|(_, &d)| d == 0)
-            .map(|(r, _)| refs.get(r).cloned().unwrap())
+            .filter(|(_, &degree)| degree == 0)
+            .map(|(reference, _)| (order_key(reference), reference.clone()))
             .collect();
-        let mut result = Vec::new();
-        while let Some(b) = queue.pop_front() {
-            let b_ref = b.reference();
-            result.push(b.clone());
+        let mut result = Vec::with_capacity(refs.len());
+        while let Some((_, reference)) = ready.pop_first() {
+            result.push(refs[&reference].clone());
             for other in &committed_leaders {
-                let o_ref = other.reference();
-                if o_ref != b_ref && other.includes.iter().any(|i| i == &b_ref) {
-                    if let Some(d) = in_degree.get_mut(&o_ref) {
-                        *d -= 1;
-                        if *d == 0 {
-                            queue.push_back(other.clone());
+                let other_ref = other.reference();
+                if other_ref != reference && other.includes.iter().any(|r| r == &reference) {
+                    if let Some(degree) = in_degree.get_mut(&other_ref) {
+                        *degree -= 1;
+                        if *degree == 0 {
+                            ready.insert(order_key(&other_ref), other_ref);
                         }
                     }
                 }
@@ -95,6 +96,38 @@ mod tests {
         let l = Linearizer::new();
         let subdag = l.linearize(vec![Data::new(block)]);
         assert_eq!(subdag.blocks.len(), 1);
+    }
+
+    #[test]
+    fn linearization_is_stable_and_preserves_dependencies() {
+        let block = |authority, digest, includes| {
+            Data::new(StatementBlock::new(
+                AuthorityIndex(authority),
+                0,
+                BlockDigest([digest; 32]),
+                includes,
+                vec![],
+                EpochNumber(0),
+                BlockSignature(vec![]),
+            ))
+        };
+        let first = block(1, 1, vec![]);
+        let second = block(2, 2, vec![]);
+        let child = block(0, 3, vec![second.reference()]);
+        let expected = vec![first.reference(), second.reference(), child.reference()];
+        for inputs in [
+            vec![child.clone(), first.clone(), second.clone()],
+            vec![second.clone(), child.clone(), first.clone()],
+            vec![first.clone(), second.clone(), child.clone()],
+        ] {
+            let actual: Vec<_> = Linearizer::new()
+                .linearize(inputs)
+                .blocks
+                .iter()
+                .map(|block| block.reference())
+                .collect();
+            assert_eq!(actual, expected);
+        }
     }
 }
 

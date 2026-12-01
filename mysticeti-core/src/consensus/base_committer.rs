@@ -1,5 +1,7 @@
 //! Base committer: wave-based direct and indirect commit decisions.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::committee::Committee;
 use crate::data::Data;
 use crate::types::{AuthorityIndex, BlockReference, RoundNumber, StatementBlock};
@@ -49,36 +51,38 @@ impl BaseCommitter {
         let decision_round = self.decision_round(wave);
         let leader_authority = self.committee.elect_leader(leader_round, self.leader_offset);
         let leader_round_refs = get_round_blocks(leader_round);
-        let leader_block_ref = leader_round_refs
-            .iter()
-            .find(|r| r.authority == leader_authority)
-            .cloned();
-        let leader_block = leader_block_ref.as_ref().and_then(|r| get_block(r));
-        let decision_refs = get_round_blocks(decision_round);
-        let mut certificates = 0u64;
-        for r in &decision_refs {
-            if let Some(b) = get_block(r) {
-                let includes_leader = leader_block_ref
-                    .as_ref()
-                    .map_or(false, |lr| b.includes.contains(lr));
-                if includes_leader {
-                    certificates += self
-                        .committee
-                        .authority(r.authority)
-                        .map(|a| a.stake)
-                        .unwrap_or(0);
-                }
+        let mut candidates = leader_round_refs.iter().filter(|r| r.authority == leader_authority);
+        let leader_block_ref = candidates.next();
+        if candidates.any(|other| Some(other) != leader_block_ref) {
+            return Some(LeaderStatus::Undecided(leader_authority, leader_round));
+        }
+
+        // Count stake by distinct authority. Conflicting blocks from one authority contribute
+        // to neither decision, even when they both include the same leader.
+        let mut seen = HashSet::new();
+        let mut votes = HashMap::new();
+        for reference in get_round_blocks(decision_round) {
+            if !seen.insert(reference.clone()) {
+                continue;
+            }
+            if let Some(block) = get_block(&reference) {
+                let supports = leader_block_ref.is_some_and(|leader| block.includes.contains(leader));
+                votes.entry(reference.authority)
+                    .and_modify(|vote| *vote = None)
+                    .or_insert(Some(supports));
             }
         }
-        if certificates >= self.committee.quorum_threshold {
-            return leader_block.map(LeaderStatus::Commit);
+
+        let stake_for = |support| -> u64 {
+            votes.iter().filter(|(_, vote)| **vote == Some(support))
+                .filter_map(|(authority, _)| self.committee.authority(*authority))
+                .map(|authority| authority.stake)
+                .sum()
+        };
+        if stake_for(true) >= self.committee.quorum_threshold {
+            return leader_block_ref.and_then(get_block).map(LeaderStatus::Commit);
         }
-        let blame_stake: u64 = decision_refs
-            .iter()
-            .filter_map(|r| self.committee.authority(r.authority))
-            .map(|a| a.stake)
-            .sum();
-        if blame_stake >= self.committee.quorum_threshold {
+        if stake_for(false) >= self.committee.quorum_threshold {
             return Some(LeaderStatus::Skip(leader_authority, leader_round));
         }
         Some(LeaderStatus::Undecided(leader_authority, leader_round))
