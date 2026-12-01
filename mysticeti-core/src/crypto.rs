@@ -31,7 +31,7 @@ impl SecretKey {
 
     /// Sign the canonical representation of a block (for digest we use hash of that representation).
     pub fn sign_block(&self, block: &StatementBlock) -> (BlockDigest, BlockSignature) {
-        let message = bincode::serialize(block).expect("block serialization");
+        let message = signing_message(block);
         let digest = BlockDigest(
             blake3::hash(&message).as_bytes()[..32]
                 .try_into()
@@ -48,7 +48,10 @@ pub fn verify_block(
     block: &StatementBlock,
     public_key: &PublicKey,
 ) -> Result<(), ed25519_dalek::SignatureError> {
-    let message = bincode::serialize(block).expect("block serialization");
+    let message = signing_message(block);
+    if blake3::hash(&message).as_bytes() != &block.digest.0 {
+        return Err(ed25519_dalek::SignatureError::new());
+    }
     let sig_bytes: [u8; 64] = block
         .signature
         .0
@@ -63,7 +66,7 @@ pub fn verify_block(
 
 /// Compute digest of a block (without signing).
 pub fn block_digest(block: &StatementBlock) -> BlockDigest {
-    let message = bincode::serialize(block).expect("block serialization");
+    let message = signing_message(block);
     BlockDigest(
         blake3::hash(&message).as_bytes()[..32]
             .try_into()
@@ -72,3 +75,11 @@ pub fn block_digest(block: &StatementBlock) -> BlockDigest {
 }
 
 // BlockSignature is defined in types.rs and used by StatementBlock.
+
+/// Sign and verify the same unsigned representation.
+fn signing_message(block: &StatementBlock) -> Vec<u8> {
+    let mut unsigned = block.clone();
+    unsigned.digest = BlockDigest([0; 32]);
+    unsigned.signature = BlockSignature(vec![]);
+    bincode::serialize(&unsigned).expect("block serialization")
+}
